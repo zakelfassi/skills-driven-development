@@ -113,12 +113,17 @@ function splitTableRow(row: string): string[] {
 }
 
 /** Serialize a Registry back to markdown. Stable ordering: skills as given, archived as given. */
-export function writeMarkdownRegistry(registry: Registry, projectName?: string): string {
-  const title = projectName ? `# Skills Registry — ${projectName}` : "# Skills Registry";
+export function writeMarkdownRegistry(
+  registry: Registry,
+  projectName?: string,
+  opts: { title?: string; note?: string } = {},
+): string {
+  const title =
+    opts.title ?? (projectName ? `# Skills Registry — ${projectName}` : "# Skills Registry");
   const lines: string[] = [
     title,
     "",
-    "> Auto-maintained. Agents update this when skills are created, used, or evolved.",
+    opts.note ?? "> Auto-maintained. Agents update this when skills are created, used, or evolved.",
     "",
     "## Available Skills",
     "",

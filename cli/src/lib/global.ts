@@ -48,6 +48,20 @@ export function globalSkillsDir(harness: Harness): string {
   return isAbsolute(raw) ? raw : join(homedir(), raw);
 }
 
+/** Expand a leading `~` / `~/`; resolve anything else relative to `base`. */
+export function expandPath(raw: string, base: string): string {
+  if (raw === "~") return homedir();
+  if (raw.startsWith("~/")) return join(homedir(), raw.slice(2));
+  return resolve(base, raw);
+}
+
+/** Display form of an absolute path: `$HOME/...` → `~/...`. */
+export function tildify(p: string): string {
+  const home = homedir();
+  if (p === home) return "~";
+  return p.startsWith(`${home}/`) ? `~/${p.slice(home.length + 1)}` : p;
+}
+
 /**
  * Ensure the global colony directory (~/.skdd/) exists with its required
  * subdirectories and seed files. Idempotent — safe to call multiple times.

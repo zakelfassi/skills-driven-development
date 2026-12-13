@@ -2,7 +2,7 @@ import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { confirm, input } from "@inquirer/prompts";
 import { skddHome } from "../lib/global.js";
-import { type Harness, resolveHarness } from "../lib/harness.js";
+import { type Harness, projectSkillsDir, resolveHarness } from "../lib/harness.js";
 import { logger } from "../lib/logger.js";
 import { addRegistryEntry } from "../lib/registry.js";
 import { NAME_MAX_LENGTH, NAME_REGEX } from "../lib/spec.js";
@@ -52,7 +52,7 @@ export async function runForge(name: string, opts: ForgeOptions = {}): Promise<n
     ? join(globalHome, "skills")
     : canonical
       ? "skills"
-      : profile.skillsDir;
+      : projectSkillsDir(profile.id);
   const skillDir = globalHome ? join(skillsRoot, name) : join(cwd, skillsRoot, name);
   const skillPath = join(skillDir, "SKILL.md");
 
@@ -143,7 +143,7 @@ export async function runForge(name: string, opts: ForgeOptions = {}): Promise<n
         quiet: true,
       });
       if (linkCode === 0) {
-        logger.dim(`refreshed ${profile.skillsDir} mirror`);
+        logger.dim(`refreshed ${profile.skillsDir ?? profile.id} mirror`);
       } else {
         logger.warn(
           `skill written but mirror refresh returned non-zero. Run \`skdd link\` to retry.`,

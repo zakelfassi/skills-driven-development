@@ -7,15 +7,24 @@ export type Harness =
   | "cursor"
   | "copilot"
   | "gemini"
+  | "antigravity"
   | "opencode"
   | "goose"
   | "amp"
-  | "droid";
+  | "droid"
+  | "omp"
+  | "openclaw"
+  | "hermes"
+  | "agents";
 
 export interface HarnessProfile {
   id: Harness;
   label: string;
-  skillsDir: string; // relative to project root
+  /**
+   * Project-scope skills dir, relative to the project root. `null` for
+   * global-only harnesses (OpenClaw, Hermes) that have no per-project dir.
+   */
+  skillsDir: string | null;
   globalSkillsDir: string; // tilde-relative; resolved by lib/global.ts::globalSkillsDir()
   instructionFile: string; // relative to project root
   instructionHint: string; // what to tell users to add
@@ -94,7 +103,103 @@ export const HARNESSES: Record<Harness, HarnessProfile> = {
     instructionFile: "AGENTS.md",
     instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
   },
+  antigravity: {
+    id: "antigravity",
+    label: "Google Antigravity",
+    skillsDir: ".agent/skills",
+    globalSkillsDir: "~/.gemini/antigravity/skills",
+    instructionFile: "AGENTS.md",
+    instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
+  },
+  omp: {
+    id: "omp",
+    label: "Oh My Pi (omp)",
+    skillsDir: ".omp/skills",
+    globalSkillsDir: "~/.omp/agent/skills",
+    instructionFile: "AGENTS.md",
+    instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
+  },
+  openclaw: {
+    id: "openclaw",
+    label: "OpenClaw",
+    skillsDir: null,
+    globalSkillsDir: "~/.openclaw/skills",
+    instructionFile: "AGENTS.md",
+    instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
+  },
+  hermes: {
+    id: "hermes",
+    label: "Hermes Agent",
+    skillsDir: null,
+    globalSkillsDir: "~/.hermes/skills",
+    instructionFile: "AGENTS.md",
+    instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
+  },
+  agents: {
+    id: "agents",
+    label: ".agents (shared)",
+    skillsDir: ".agents/skills",
+    globalSkillsDir: "~/.agents/skills",
+    instructionFile: "AGENTS.md",
+    instructionHint: "Add a `## Skills` section pointing at `.skills-registry.md`",
+  },
 };
+
+export const HARNESS_IDS = Object.keys(HARNESSES) as Harness[];
+
+/** Alternate names users type for a harness (`--harness factory` → droid). */
+export const HARNESS_ALIASES: Record<string, Harness> = {
+  "claude-code": "claude",
+  factory: "droid",
+  agy: "antigravity",
+  "oh-my-pi": "omp",
+  pi: "omp",
+  "gemini-cli": "gemini",
+  "github-copilot": "copilot",
+};
+
+/** Resolve a user-typed harness name (id or alias, case-insensitive). */
+export function normalizeHarness(name: string): Harness | null {
+  const key = name.trim().toLowerCase();
+  if ((HARNESS_IDS as string[]).includes(key)) return key as Harness;
+  return HARNESS_ALIASES[key] ?? null;
+}
+
+/**
+ * Parse a comma-separated `--harness` list into harness ids. Unknown names
+ * throw with the full list of valid ids, instead of crashing later on an
+ * undefined profile. `extra` admits custom target ids from `.skdd-sync.json`.
+ */
+export function parseHarnessList(input: string, extra: string[] = []): string[] {
+  const out: string[] = [];
+  for (const raw of input.split(",")) {
+    const name = raw.trim();
+    if (!name) continue;
+    const id = normalizeHarness(name) ?? (extra.includes(name) ? name : null);
+    if (!id) {
+      const valid = [...HARNESS_IDS, ...extra].join(", ");
+      throw new Error(`Unknown harness '${name}'. Valid: ${valid}`);
+    }
+    if (!out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
+/** Harness ids with a project-scope skills dir (excludes global-only harnesses). */
+export function projectHarnessIds(): Harness[] {
+  return HARNESS_IDS.filter((h) => HARNESSES[h].skillsDir !== null);
+}
+
+/** Project-scope skills dir for a harness; throws for global-only harnesses. */
+export function projectSkillsDir(harness: Harness): string {
+  const dir = HARNESSES[harness].skillsDir;
+  if (dir === null) {
+    throw new Error(
+      `${HARNESSES[harness].label} has no project-scope skills dir — it is global-only. Use --global (-g).`,
+    );
+  }
+  return dir;
+}
 
 const HARNESS_MARKERS: Array<[Harness, string[]]> = [
   ["claude", [".claude/skills", "CLAUDE.md", ".claude"]],
@@ -106,6 +211,10 @@ const HARNESS_MARKERS: Array<[Harness, string[]]> = [
   ["goose", [".goose/skills", ".goose"]],
   ["amp", [".amp/skills", ".amp"]],
   ["droid", [".factory/skills", ".factory"]],
+  // v2 harnesses go last so single-harness detection order for existing projects is unchanged.
+  ["omp", [".omp/skills"]],
+  ["antigravity", [".agent/skills"]],
+  ["agents", [".agents/skills"]],
 ];
 
 export function detectHarness(cwd: string): Harness | null {
@@ -139,7 +248,10 @@ export function resolveHarness(
   explicit: Harness | "auto" | undefined,
 ): HarnessProfile {
   if (explicit && explicit !== "auto") {
-    return HARNESSES[explicit];
+    const profile = HARNESSES[explicit];
+    if (!profile)
+      throw new Error(`Unknown harness '${explicit}'. Valid: ${HARNESS_IDS.join(", ")}`);
+    return profile;
   }
   const detected = detectHarness(cwd);
   if (detected) return HARNESSES[detected];

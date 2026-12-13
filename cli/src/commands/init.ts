@@ -1,7 +1,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { ensureGlobalColony, skddHome } from "../lib/global.js";
-import { type Harness, resolveHarness } from "../lib/harness.js";
+import { type Harness, projectSkillsDir, resolveHarness } from "../lib/harness.js";
 import { logger } from "../lib/logger.js";
 import {
   EMPTY_REGISTRY_MD,
@@ -35,20 +35,21 @@ export async function runInit(opts: InitOptions = {}): Promise<number> {
 
   const cwd = resolve(opts.cwd ?? process.cwd());
   const profile = resolveHarness(cwd, opts.harness);
+  const harnessDir = projectSkillsDir(profile.id); // global-only harnesses throw: use -g
   const canonical = opts.canonical !== false; // default true
 
   logger.heading(`skdd init — ${profile.label}${canonical ? " (canonical)" : " (flat)"}`);
   logger.dim(`project: ${cwd}`);
   if (canonical) {
     logger.dim(`canonical: skills/`);
-    logger.dim(`mirror:    ${profile.skillsDir}`);
+    logger.dim(`mirror:    ${harnessDir}`);
   } else {
-    logger.dim(`skills dir: ${profile.skillsDir}`);
+    logger.dim(`skills dir: ${harnessDir}`);
   }
   logger.dim(`instruction file: ${profile.instructionFile}`);
   console.log("");
 
-  const skillsDir = canonical ? "skills" : profile.skillsDir;
+  const skillsDir = canonical ? "skills" : harnessDir;
   const skillforgeDir = join(cwd, skillsDir, "skillforge");
   const skillforgePath = join(skillforgeDir, "SKILL.md");
 
@@ -80,13 +81,8 @@ export async function runInit(opts: InitOptions = {}): Promise<number> {
   // 3. Ensure instruction file has the skills block
   const instructionPath = join(cwd, profile.instructionFile);
   const block = canonical
-    ? renderCanonicalInstructionBlock(
-        "skills",
-        profile.skillsDir,
-        ".skills-registry.md",
-        profile.label,
-      )
-    : renderHarnessInstructionBlock(profile.skillsDir, ".skills-registry.md");
+    ? renderCanonicalInstructionBlock("skills", harnessDir, ".skills-registry.md", profile.label)
+    : renderHarnessInstructionBlock(harnessDir, ".skills-registry.md");
   const instructionDir = dirname(instructionPath);
   if (!existsSync(instructionDir)) {
     mkdirSync(instructionDir, { recursive: true });

@@ -146,7 +146,7 @@ function scanForSkills(root: string, canonical: string, globalMode = false): Imp
     }
   } else {
     for (const profile of Object.values(HARNESSES)) {
-      add(join(root, profile.skillsDir), profile.id);
+      if (profile.skillsDir) add(join(root, profile.skillsDir), profile.id);
     }
   }
 
@@ -411,7 +411,7 @@ async function applyConsolidation(
     }
   } else {
     for (const profile of Object.values(HARNESSES)) {
-      harnessDirsToCheck.push(join(root, profile.skillsDir));
+      if (profile.skillsDir) harnessDirsToCheck.push(join(root, profile.skillsDir));
     }
   }
   for (const hDir of harnessDirsToCheck) {
@@ -491,7 +491,7 @@ function rescanForApply(root: string, canonical: string, globalMode = false): Im
     }
   } else {
     for (const profile of Object.values(HARNESSES)) {
-      add(join(root, profile.skillsDir), profile.id);
+      if (profile.skillsDir) add(join(root, profile.skillsDir), profile.id);
     }
   }
   return entries;

@@ -1,5 +1,6 @@
 import { Command } from "commander";
 import { runAdd } from "./commands/add.js";
+import { runBudget } from "./commands/budget.js";
 import { runDoctor } from "./commands/doctor.js";
 import { runDrops } from "./commands/drops.js";
 import { runForge } from "./commands/forge.js";
@@ -10,10 +11,12 @@ import { runLink } from "./commands/link.js";
 import { runList } from "./commands/list.js";
 import { runMcpAdd, runMcpList, runMcpRemove, runMcpSync } from "./commands/mcp.js";
 import { runPush } from "./commands/push.js";
+import { runRegistryRebuild } from "./commands/registry.js";
 import { runShow } from "./commands/show.js";
+import { runSync } from "./commands/sync.js";
 import { runValidate } from "./commands/validate.js";
 import type { LinkMode } from "./lib/fs-link.js";
-import type { Harness } from "./lib/harness.js";
+import { HARNESS_IDS, type Harness, normalizeHarness, parseHarnessList } from "./lib/harness.js";
 import { logger } from "./lib/logger.js";
 import type { McpHostId } from "./lib/mcp/schema.js";
 import { parseKvPairs } from "./lib/parse-kv-pairs.js";
@@ -21,6 +24,26 @@ import { parseShellArgs } from "./lib/parse-shell-args.js";
 
 declare const __SKDD_VERSION__: string;
 const VERSION = typeof __SKDD_VERSION__ !== "undefined" ? __SKDD_VERSION__ : "0.0.0-dev";
+
+const HARNESS_HELP = HARNESS_IDS.join("|");
+
+/** Resolve a single `--harness` value (id, alias, or auto); unknown names fail fast. */
+function oneHarness(value: string): Harness | "auto" {
+  if (value === "auto") return "auto";
+  const h = normalizeHarness(value);
+  if (!h) throw new Error(`Unknown harness '${value}'. Valid: ${HARNESS_IDS.join(", ")}, auto`);
+  return h;
+}
+
+/** Collect a repeatable / comma-separated numeric option (`--cap 16000 --cap 32000`). */
+function numberList(value: string, acc: number[] = []): number[] {
+  for (const part of value.split(",")) {
+    const n = Number(part.trim().replace(/k$/i, "000"));
+    if (!Number.isFinite(n) || n <= 0) throw new Error(`Not a positive number: '${part}'`);
+    acc.push(n);
+  }
+  return acc;
+}
 
 const program = new Command();
 
@@ -34,11 +57,7 @@ program
 program
   .command("init")
   .description("Scaffold a SkDD colony in the current project (canonical skills/ + harness mirror)")
-  .option(
-    "-H, --harness <name>",
-    "Target harness: claude|codex|cursor|copilot|gemini|opencode|goose|amp|droid|auto",
-    "auto",
-  )
+  .option("-H, --harness <name>", `Target harness: ${HARNESS_HELP}|auto`, "auto")
   .option("-f, --force", "Overwrite existing skillforge stub", false)
   .option(
     "--no-canonical",
@@ -56,7 +75,7 @@ program
       global: boolean;
     }) => {
       const code = await runInit({
-        harness: opts.harness,
+        harness: oneHarness(opts.harness),
         force: opts.force,
         canonical: opts.canonical,
         global: opts.global,
@@ -83,11 +102,7 @@ program
   .argument("<name>", "Skill name (kebab-case, ≤64 chars)")
   .option("-d, --from-description <text>", "Skill description (required in non-interactive mode)")
   .option("-n, --non-interactive", "Skip interactive prompts (CI / agent-driven use)", false)
-  .option(
-    "-H, --harness <name>",
-    "Target harness: claude|codex|cursor|copilot|gemini|opencode|goose|amp|droid|auto",
-    "auto",
-  )
+  .option("-H, --harness <name>", `Target harness: ${HARNESS_HELP}|auto`, "auto")
   .option("--forged-by <id>", "Attribution for metadata.forged-by", "skdd-cli")
   .option("--no-canonical", "Write to the harness-specific dir instead of canonical skills/")
   .option("--skip-link", "Skip the post-forge mirror refresh (canonical mode only)", false)
@@ -108,7 +123,7 @@ program
       const code = await runForge(name, {
         fromDescription: opts.fromDescription,
         nonInteractive: opts.nonInteractive,
-        harness: opts.harness,
+        harness: oneHarness(opts.harness),
         forgedBy: opts.forgedBy,
         canonical: opts.canonical,
         skipLink: opts.skipLink,
@@ -128,7 +143,7 @@ program
   )
   .option(
     "-H, --harness <list>",
-    "Comma-separated harness list: claude|codex|cursor|copilot|gemini|opencode|goose|amp|droid; defaults to detected",
+    `Comma-separated harness list: ${HARNESS_HELP}; defaults to detected`,
   )
   .option(
     "-f, --force",
@@ -138,8 +153,19 @@ program
   .option("-q, --quiet", "Suppress per-mirror progress output", false)
   .option("-g, --global", "Link global colony (~/.skdd/skills/) into harness global dirs")
   .option(
+    "--per-skill",
+    "Link each colony skill individually into each harness dir (zero-drift symlinks; never overwrites or deletes unmanaged skills). Same engine as 'skdd sync --apply'.",
+    false,
+  )
+  .option("-n, --dry-run", "With --per-skill: print the plan without changing anything", false)
+  .option(
+    "--reclaim-shadows",
+    "With --per-skill: replace stale real-dir copies of colony skills with links (each copy is moved to .skdd-forks/ first)",
+    false,
+  )
+  .option(
     "--adopt",
-    "Copy colony skills INTO each (possibly populated) harness dir instead of symlinking the whole dir — strictly additive: never overwrites or deletes anything in the target. A same-named skill that differs is left untouched (it may be a fork) and reported for manual resolution.",
+    "Copy colony skills INTO each (possibly populated) harness dir instead of symlinking the whole dir — strictly additive: never overwrites or deletes anything in the target. A same-named skill that differs is left untouched (it may be a fork) and reported for manual resolution. Prefer --per-skill: copies drift, links don't.",
     false,
   )
   .action(
@@ -149,18 +175,140 @@ program
       force: boolean;
       quiet: boolean;
       global: boolean;
+      perSkill: boolean;
+      dryRun: boolean;
+      reclaimShadows: boolean;
       adopt: boolean;
     }) => {
+      // --per-skill also accepts custom target ids from .skdd-sync.json; runSync validates those.
       const harnesses = opts.harness
-        ? (opts.harness.split(",").map((s) => s.trim()) as Harness[])
+        ? opts.perSkill
+          ? opts.harness.split(",").map((s) => s.trim())
+          : (parseHarnessList(opts.harness) as Harness[])
         : undefined;
       const code = await runLink({
         mode: opts.mode,
-        harnesses,
+        harnesses: harnesses as Harness[] | undefined,
         force: opts.force,
         quiet: opts.quiet,
         global: opts.global,
         adopt: opts.adopt,
+        perSkill: opts.perSkill,
+        dryRun: opts.dryRun,
+        reclaimShadows: opts.reclaimShadows,
+      });
+      process.exit(code);
+    },
+  );
+
+program
+  .command("sync")
+  .description(
+    "Per-skill, zero-drift sync of the colony into every harness dir. Prints the plan by default; --apply executes it. Never overwrites or deletes unmanaged skills.",
+  )
+  .option(
+    "-g, --global",
+    "Sync the global colony (~/.skdd/skills/) into harness global dirs",
+    false,
+  )
+  .option(
+    "-H, --harness <list>",
+    `Comma-separated harness/custom target ids (${HARNESS_HELP}, or ids from .skdd-sync.json 'targets'); defaults to every detected dir`,
+  )
+  .option("-a, --apply", "Execute the plan (default is a dry run)", false)
+  .option("-n, --dry-run", "Only print the plan (the default; overrides --apply)", false)
+  .option(
+    "--reclaim-shadows",
+    "Replace real-dir copies / foreign links of colony skills with colony links — each copy is moved to .skdd-forks/ first",
+    false,
+  )
+  .option(
+    "--remote",
+    "First 'git pull --rebase' the colony; registry conflicts are regenerated deterministically, anything else aborts cleanly",
+    false,
+  )
+  .option("-v, --verbose", "List every skill, including unchanged links", false)
+  .option("-j, --json", "Emit the plan (and results) as JSON", false)
+  .action(
+    async (opts: {
+      global: boolean;
+      harness?: string;
+      apply: boolean;
+      dryRun: boolean;
+      reclaimShadows: boolean;
+      remote: boolean;
+      verbose: boolean;
+      json: boolean;
+    }) => {
+      const code = await runSync({
+        global: opts.global,
+        harnesses: opts.harness ? opts.harness.split(",").map((s) => s.trim()) : undefined,
+        apply: opts.apply && !opts.dryRun,
+        reclaimShadows: opts.reclaimShadows,
+        remote: opts.remote,
+        verbose: opts.verbose,
+        json: opts.json,
+      });
+      process.exit(code);
+    },
+  );
+
+const registry = new Command("registry").description(
+  "Maintain .skills-registry.md (deterministic, merge-conflict-free)",
+);
+
+registry
+  .command("rebuild")
+  .description(
+    "Regenerate the registry from SKILL.md frontmatter, sorted by name; keeps Source / Last Used / Uses and the Archived section, and merges git conflict markers",
+  )
+  .option("-g, --global", "Rebuild the global colony's registry (~/.skdd/)", false)
+  .option("--check", "Exit 1 if the registry is not already in deterministic form (CI)", false)
+  .option("-n, --dry-run", "Show what would change without writing", false)
+  .option("-j, --json", "Emit a machine-readable report", false)
+  .action(async (opts: { global: boolean; check: boolean; dryRun: boolean; json: boolean }) => {
+    const code = await runRegistryRebuild(opts);
+    process.exit(code);
+  });
+
+program.addCommand(registry);
+
+program
+  .command("budget")
+  .alias("audit")
+  .description(
+    "Token-budget & sprawl audit: description footprint per harness vs listing caps, near-duplicate triggers, missing 'Use when' clauses, model-era prose, and a trim/archive shortlist",
+  )
+  .option("-g, --global", "Audit the global colony (~/.skdd/) and harness global dirs", false)
+  .option(
+    "--cap <chars>",
+    "Listing cap in characters; repeatable or comma-separated (default 16000,32000; '16k' works)",
+    numberList,
+  )
+  .option(
+    "--similarity <0-1>",
+    "Near-duplicate threshold: TF-IDF cosine similarity of descriptions (default 0.2)",
+    Number.parseFloat,
+  )
+  .option("--top <n>", "Shortlist length", (v) => Number.parseInt(v, 10), 15)
+  .option("--strict", "Exit 1 when the colony listing exceeds the smallest cap", false)
+  .option("-j, --json", "Emit a machine-readable report", false)
+  .action(
+    async (opts: {
+      global: boolean;
+      cap?: number[];
+      similarity?: number;
+      top: number;
+      strict: boolean;
+      json: boolean;
+    }) => {
+      const code = await runBudget({
+        global: opts.global,
+        caps: opts.cap,
+        similarity: opts.similarity,
+        top: opts.top,
+        strict: opts.strict,
+        json: opts.json,
       });
       process.exit(code);
     },
@@ -201,8 +349,19 @@ program
     "Check the global colony (~/.skdd/) instead of the current project",
     false,
   )
-  .action(async (opts: { json: boolean; global: boolean }) => {
-    const code = await runDoctor({ json: opts.json, global: opts.global });
+  .option(
+    "--fix",
+    "Repair dead symlinks (repoint colony-named ones, remove the rest with a receipt) and regenerate the registry. Never touches real files or directories.",
+    false,
+  )
+  .option("-n, --dry-run", "Show the --fix plan without changing anything", false)
+  .action(async (opts: { json: boolean; global: boolean; fix: boolean; dryRun: boolean }) => {
+    const code = await runDoctor({
+      json: opts.json,
+      global: opts.global,
+      fix: opts.fix,
+      dryRun: opts.dryRun,
+    });
     process.exit(code);
   });
 
