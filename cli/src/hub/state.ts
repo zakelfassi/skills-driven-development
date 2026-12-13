@@ -3,7 +3,7 @@ import { dirname, join, relative, resolve } from "node:path";
 import { collectDoctorChecks, type DoctorCheck } from "../commands/doctor.js";
 import { dirTreeHash } from "../lib/dir-tree-hash.js";
 import { skddHome } from "../lib/global.js";
-import { HARNESSES, type Harness } from "../lib/harness.js";
+import { HARNESSES, type Harness, projectHarnessIds, projectSkillsDir } from "../lib/harness.js";
 import { ADAPTERS, type HostReadResult, type HostSyncPlan } from "../lib/mcp/adapters/index.js";
 import { isIntendedForHost } from "../lib/mcp/intent.js";
 import {
@@ -137,11 +137,11 @@ export function buildMirrorRows(root: string): MirrorRow[] {
   // Resolve canonical path once — used by symlink verification below.
   const canonicalPath = state ? resolve(root, state.canonical) : resolve(root, "skills");
 
-  const harnessKeys = Object.keys(HARNESSES) as Harness[];
-  for (const h of harnessKeys) {
+  for (const h of projectHarnessIds()) {
     const profile = HARNESSES[h];
-    const mirrorTarget = join(root, profile.skillsDir);
-    const recorded = state?.mirrors.find((m) => m.target.includes(profile.skillsDir));
+    const skillsDir = projectSkillsDir(h);
+    const mirrorTarget = join(root, skillsDir);
+    const recorded = state?.mirrors.find((m) => m.target.includes(skillsDir));
 
     let statusResult: Pick<MirrorRow, "status" | "driftKind">;
     if (!recorded) {
@@ -155,7 +155,7 @@ export function buildMirrorRows(root: string): MirrorRow[] {
     rows.push({
       harness: h,
       label: profile.label ?? h,
-      target: profile.skillsDir,
+      target: skillsDir,
       ...statusResult,
     });
   }

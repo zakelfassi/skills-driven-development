@@ -166,7 +166,12 @@ describe("resolveHarness", () => {
     for (const harness of Object.values(HARNESSES)) {
       expect(harness.id).toBeTruthy();
       expect(harness.label).toBeTruthy();
-      expect(harness.skillsDir).toBeTruthy();
+      // Global-only harnesses (OpenClaw, Hermes) have no project skills dir.
+      if (harness.id === "openclaw" || harness.id === "hermes") {
+        expect(harness.skillsDir).toBeNull();
+      } else {
+        expect(harness.skillsDir).toBeTruthy();
+      }
       expect(harness.globalSkillsDir).toBeTruthy();
       expect(harness.instructionFile).toBeTruthy();
     }

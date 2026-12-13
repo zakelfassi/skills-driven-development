@@ -14,11 +14,29 @@ export interface McpHostSyncInfo {
   lastSync: string; // ISO timestamp
 }
 
+/**
+ * A user-declared skills dir that `skdd sync` should treat like a built-in
+ * harness (a second Claude profile, a work-only agent, a vendor tool skdd
+ * doesn't know yet). `path` may start with `~/`; relative paths resolve
+ * against the colony root.
+ */
+export interface CustomTarget {
+  id: string;
+  path: string;
+  label?: string;
+}
+
 export interface SyncState {
   version: number;
   canonical: string; // path relative to project root
   mirrors: SyncMirror[];
   mcp?: { hosts: Record<string, McpHostSyncInfo> }; // keyed by McpHostId
+  /** Extra per-skill sync targets beyond the built-in harness table. */
+  targets?: CustomTarget[];
+  /** Skill names never linked on this machine (on top of machines/<machine>.exclude). */
+  exclude?: string[];
+  /** Machine profile name; selects machines/<machine>.exclude. Default: hostname. */
+  machine?: string;
 }
 
 export const STATE_VERSION = 2;
@@ -68,6 +86,23 @@ export function loadState(cwd: string): SyncState | null {
       } else {
         state.mcp = { hosts: {} };
       }
+    }
+    // User-authored v2 config — preserved verbatim through every load/save cycle
+    // so `skdd link`/`skdd mcp sync` rewriting the file never drops it.
+    if (Array.isArray(raw.targets)) {
+      state.targets = (raw.targets as unknown[]).filter(
+        (t): t is CustomTarget =>
+          t !== null &&
+          typeof t === "object" &&
+          typeof (t as CustomTarget).id === "string" &&
+          typeof (t as CustomTarget).path === "string",
+      );
+    }
+    if (Array.isArray(raw.exclude)) {
+      state.exclude = (raw.exclude as unknown[]).filter((s): s is string => typeof s === "string");
+    }
+    if (typeof raw.machine === "string" && raw.machine.length > 0) {
+      state.machine = raw.machine;
     }
     return state;
   } catch {

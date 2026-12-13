@@ -134,7 +134,19 @@ skdd mcp sync
 
 # List skills across project + global colony
 skdd list --global
+
+# v2: per-skill, zero-drift links into every populated harness dir (plan first, then --apply)
+skdd sync -g
+skdd sync -g --apply
+
+# Health + repair: dead links, shadow copies, registry drift (dry-run shows the fix plan)
+skdd doctor -g --dry-run
+
+# How much of each harness's skill-listing budget the colony eats
+skdd budget -g
 ```
+
+**Multiple machines?** Keep `~/.skdd` in git. `skdd sync -g --remote --apply` pulls with rebase, regenerates the registry deterministically if two machines both touched it (no more hand-merging `.skills-registry.md`), and relinks. Per-machine skill excludes live in `machines/<name>.exclude`.
 
 `~/.skdd/` layout:
 
@@ -148,7 +160,7 @@ skdd list --global
 
 **`skdd hub`** opens an Ink TUI with four panes: skills (project + global), mirror status + link/unlink toggles, MCP server × host matrix, and a doctor report — all in one screen.
 
-**`skdd mcp sync`** writes your `~/.skdd/mcp.json` to all installed harness configs using merge-not-overwrite adapters. Supports `${VAR}` environment placeholders (secrets never round-trip), per-server host allowlists, and `--dry-run` mode. Adapters cover all 7 MCP hosts: `claude-code`, `claude-desktop`, `codex`, `droid`, `cursor`, `opencode`, `gemini`. (The 9 harnesses in the support matrix include 2 that do not have an MCP config format: GitHub Copilot and Goose.)
+**`skdd mcp sync`** writes your `~/.skdd/mcp.json` to all installed harness configs using merge-not-overwrite adapters. Supports `${VAR}` environment placeholders (secrets never round-trip), per-server host allowlists, and `--dry-run` mode. Adapters cover all 7 MCP hosts: `claude-code`, `claude-desktop`, `codex`, `droid`, `cursor`, `opencode`, `gemini`. (Harnesses in the support matrix without an MCP config adapter — GitHub Copilot, Goose, Amp, omp, Antigravity, OpenClaw, Hermes — are skills-only.)
 
 ---
 
@@ -180,9 +192,14 @@ SkDD works in any harness that understands the Agent Skills spec. Skills live in
 | **OpenCode** | `.opencode/skills` | `~/.config/opencode/skills` | symlink / copy | [docs](docs/integrations/opencode.md) |
 | **Goose** | `.goose/skills` | `~/.agents/skills` | symlink / copy | [docs](docs/integrations/goose.md) |
 | **Amp** | `.amp/skills` | `~/.config/agents/skills` | symlink / copy | [docs](docs/integrations/amp.md) |
-| **Factory Droid** | `.factory/skills` | `~/.factory/skills` | symlink / copy | [docs](docs/integrations/droid.md) |
+| **Factory Droid** (`droid`, alias `factory`) | `.factory/skills` | `~/.factory/skills` | symlink / copy | [docs](docs/integrations/droid.md) |
+| **Oh My Pi** (`omp`) | `.omp/skills` | `~/.omp/agent/skills` | symlink / copy / per-skill | — |
+| **Google Antigravity** (`antigravity`, alias `agy`) | `.agent/skills` | `~/.gemini/antigravity/skills` | symlink / copy / per-skill | — |
+| **Shared `.agents`** (`agents`) | `.agents/skills` | `~/.agents/skills` | symlink / copy / per-skill | — |
+| **OpenClaw** (`openclaw`) | — (global-only) | `~/.openclaw/skills` | per-skill | — |
+| **Hermes Agent** (`hermes`) | — (global-only) | `~/.hermes/skills` | per-skill | — |
 
-Use `skdd init --harness=<name>` for a single harness, or `skdd link --harness=claude,codex,cursor` to materialize mirrors for multiple harnesses at once. One `skills/` directory — no duplication, no drift.
+Use `skdd init --harness=<name>` for a single harness, or `skdd link --harness=claude,codex,cursor` to materialize mirrors for multiple harnesses at once. One `skills/` directory — no duplication, no drift. Global harness dirs that already hold other skills get **per-skill** links via `skdd sync -g --apply` (every harness above supports it); any other skills dir can be added as a custom target in `.skdd-sync.json`.
 
 ---
 

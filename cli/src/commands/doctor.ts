@@ -1,12 +1,41 @@
-import { existsSync, lstatSync, readFileSync, readlinkSync } from "node:fs";
+import {
+  existsSync,
+  lstatSync,
+  readdirSync,
+  readFileSync,
+  readlinkSync,
+  statSync,
+  unlinkSync,
+} from "node:fs";
+import { homedir } from "node:os";
 import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import matter from "gray-matter";
 import { dirTreeHash } from "../lib/dir-tree-hash.js";
-import { globalSkillsDir, skddHome } from "../lib/global.js";
-import { detectAllHarnesses, HARNESSES, type Harness } from "../lib/harness.js";
+import { skddHome, tildify } from "../lib/global.js";
+import { detectAllHarnesses } from "../lib/harness.js";
 import { logger, pc } from "../lib/logger.js";
+import {
+  applyTargetPlan,
+  countActions,
+  forksStamp,
+  lstatOrNull,
+  type Mutation,
+  type PlanItem,
+  realOrNull,
+  type TargetPlan,
+  writeReceipt,
+} from "../lib/per-skill.js";
 import { loadRegistry, type Registry, registryExists } from "../lib/registry.js";
+import {
+  planRegistryRebuild,
+  type RebuildPlan,
+  registryDriftSummary,
+  splitConflict,
+  writeRegistryRebuild,
+} from "../lib/registry-rebuild.js";
 import { findSkills, type ParsedSkill, parseSkill } from "../lib/skill.js";
-import { loadState } from "../lib/sync-state.js";
+import { loadState, type SyncState } from "../lib/sync-state.js";
+import { computeSyncContext, type SyncContext } from "./sync.js";
 import { validateSkill } from "./validate.js";
 
 export type CheckStatus = "ok" | "warn" | "error";
@@ -22,6 +51,17 @@ export interface DoctorOptions {
   cwd?: string;
   json?: boolean;
   global?: boolean;
+  /** Repair dead symlinks (heal/prune/remove) and regenerate the registry. */
+  fix?: boolean;
+  /** Show what --fix would do without changing anything. */
+  dryRun?: boolean;
+}
+
+/** One repair `doctor --fix` would perform. */
+export interface DoctorFix {
+  kind: "heal-link" | "prune-link" | "remove-dead-link" | "rebuild-registry";
+  path: string;
+  detail: string;
 }
 
 interface ColonyManifest {
@@ -40,7 +80,7 @@ const INSTRUCTION_FILES = [
 export async function collectDoctorChecks(
   root: string,
   opts: { global?: boolean } = {},
-): Promise<{ checks: DoctorCheck[]; canonical: string }> {
+): Promise<{ checks: DoctorCheck[]; canonical: string; fixes: DoctorFix[] }> {
   const checks: DoctorCheck[] = [];
 
   const canonical = checkColony(root, checks);
@@ -48,30 +88,171 @@ export async function collectDoctorChecks(
   const parsedSkills = checkSkillsDir(root, canonical, canonicalPath, checks);
   checkValidation(parsedSkills, checks);
   checkRegistry(root, parsedSkills, canonical, checks);
+  const rebuild = existsSync(canonicalPath)
+    ? checkRegistryDrift(root, checks, opts.global ?? false)
+    : null;
+
+  let ctx: SyncContext | null = null;
+  if (existsSync(canonicalPath)) {
+    try {
+      ctx = computeSyncContext({ global: opts.global, cwd: root });
+    } catch (err) {
+      checks.push({
+        section: "Mirrors",
+        status: "warn",
+        message: `could not inspect harness dirs: ${(err as Error).message}`,
+      });
+    }
+  }
   if (opts.global) {
-    checkGlobalMirrors(canonicalPath, checks);
+    checkGlobalMirrors(root, canonicalPath, ctx, checks);
   } else {
     checkMirrors(root, canonicalPath, checks);
+    if (ctx) checkProjectDeadLinks(ctx, checks);
   }
   if (!opts.global) {
     checkInstructions(root, checks);
   }
 
-  return { checks, canonical };
+  return { checks, canonical, fixes: planFixes(ctx, rebuild, opts.global ?? false) };
 }
 
 export async function runDoctor(opts: DoctorOptions = {}): Promise<number> {
   const root = opts.global ? skddHome() : resolve(opts.cwd ?? process.cwd());
 
-  const { checks, canonical } = await collectDoctorChecks(root, { global: opts.global });
+  let report = await collectDoctorChecks(root, { global: opts.global });
+  let applied: { mutations: Mutation[]; errors: string[]; receipt: string | null } | undefined;
+  if (opts.fix && !opts.dryRun && report.fixes.length > 0) {
+    applied = applyFixes(root, opts.global ?? false);
+    report = await collectDoctorChecks(root, { global: opts.global });
+  }
+  const showPlan = opts.dryRun || (opts.fix && !applied);
 
   if (opts.json) {
-    emitJson(root, canonical, checks);
+    emitJson(root, report.canonical, report.checks, {
+      fixes: showPlan ? report.fixes : undefined,
+      applied,
+    });
   } else {
-    emitHuman(root, canonical, checks);
+    emitHuman(root, report.canonical, report.checks);
+    if (applied) emitApplied(applied);
+    else if (showPlan) emitFixPlan(report.fixes, opts.global ?? false);
   }
 
-  return checks.some((c) => c.status === "error") ? 1 : 0;
+  if (applied && applied.errors.length > 0) return 1;
+  return report.checks.some((c) => c.status === "error") ? 1 : 0;
+}
+
+// ── --fix ────────────────────────────────────────────────────────────────────
+
+/**
+ * Everything --fix may touch: dead symlinks (repointed when a colony skill of
+ * that name exists, removed when they point into the colony at a vanished
+ * skill or nowhere at all) and the generated registry files. Real files and
+ * directories are never in this list.
+ */
+function planFixes(
+  ctx: SyncContext | null,
+  rebuild: RebuildPlan | null,
+  global: boolean,
+): DoctorFix[] {
+  const fixes: DoctorFix[] = [];
+  for (const plan of ctx?.plans ?? []) {
+    for (const item of plan.items) {
+      if (item.action === "heal") {
+        fixes.push({
+          kind: "heal-link",
+          path: item.path,
+          detail: `dead link → ${item.previousLink}; repoint to the colony skill`,
+        });
+      } else if (item.action === "prune" && realOrNull(item.path) === null) {
+        fixes.push({
+          kind: "prune-link",
+          path: item.path,
+          detail: `dead link into the colony → ${item.previousLink}; skill no longer exists`,
+        });
+      } else if (item.action === "broken") {
+        fixes.push({
+          kind: "remove-dead-link",
+          path: item.path,
+          detail: `dead link → ${item.previousLink}; removed (target recorded in the receipt)`,
+        });
+      }
+    }
+  }
+  if (rebuild && registryNeedsFix(rebuild, global)) {
+    fixes.push({
+      kind: "rebuild-registry",
+      path: ".skills-registry.md",
+      detail: `regenerate deterministically (${registryDriftSummary(rebuild) || "format"})`,
+    });
+  }
+  return fixes;
+}
+
+function applyFixes(
+  root: string,
+  global: boolean,
+): { mutations: Mutation[]; errors: string[]; receipt: string | null } {
+  const forksDir = join(root, ".skdd-forks", forksStamp());
+  const mutations: Mutation[] = [];
+  const errors: string[] = [];
+  const ctx = computeSyncContext({ global, cwd: root });
+  for (const plan of ctx.plans) {
+    // Dead links only: heal + prune of dangling links go through the sync applier
+    // (which re-checks each entry is still a symlink right before touching it).
+    const dead: TargetPlan = {
+      ...plan,
+      items: plan.items.filter(
+        (i) => i.action === "heal" || (i.action === "prune" && realOrNull(i.path) === null),
+      ),
+    };
+    const r = applyTargetPlan(dead, { forksDir });
+    mutations.push(...r.mutations);
+    errors.push(...r.errors.map((e) => `${tildify(e.path)}: ${e.message}`));
+    for (const item of plan.items.filter((i) => i.action === "broken")) {
+      try {
+        removeDeadLink(item);
+        mutations.push({ action: "broken", path: item.path, previous: item.previousLink });
+      } catch (err) {
+        errors.push(`${tildify(item.path)}: ${(err as Error).message}`);
+      }
+    }
+  }
+  try {
+    const rebuild = planRegistryRebuild(root);
+    if (registryNeedsFix(rebuild, global)) {
+      for (const p of writeRegistryRebuild(root, rebuild)) {
+        mutations.push({ action: "registry", path: p, now: "regenerated" });
+      }
+    }
+  } catch (err) {
+    errors.push(`registry: ${(err as Error).message}`);
+  }
+  return { mutations, errors, receipt: writeReceipt(forksDir, "doctor", mutations) };
+}
+
+/**
+ * Global colonies are generated artifacts: any difference is fixed. A project
+ * registry may hold curated descriptions, so --fix only rewrites it for real
+ * drift (missing/stale rows or conflict markers), never for wording or order.
+ */
+function registryNeedsFix(plan: RebuildPlan, global: boolean): boolean {
+  if (!plan.changed) return false;
+  if (global) return true;
+  return plan.resolvedConflict || plan.added.length > 0 || plan.removed.length > 0;
+}
+
+/** Unlink a symlink only if it is STILL dangling — never a file, dir, or live link. */
+function removeDeadLink(item: PlanItem): void {
+  if (
+    !lstatOrNull(item.path)?.isSymbolicLink() ||
+    readlinkSync(item.path) !== item.previousLink ||
+    realOrNull(item.path) !== null
+  ) {
+    throw new Error("no longer the same dead symlink — left untouched");
+  }
+  unlinkSync(item.path);
 }
 
 function checkColony(cwd: string, checks: DoctorCheck[]): string {
@@ -165,10 +346,13 @@ function checkValidation(parsedSkills: ParsedSkill[], checks: DoctorCheck[]): vo
   if (parsedSkills.length === 0) return;
   let errors = 0;
   let warns = 0;
+  const failing: string[] = [];
   for (const skill of parsedSkills) {
     const issues = validateSkill(skill);
-    errors += issues.filter((i) => i.severity === "error").length;
+    const e = issues.filter((i) => i.severity === "error").length;
+    errors += e;
     warns += issues.filter((i) => i.severity === "warn").length;
+    if (e > 0) failing.push(skill.dirName);
   }
   if (errors === 0 && warns === 0) {
     checks.push({
@@ -182,7 +366,7 @@ function checkValidation(parsedSkills: ParsedSkill[], checks: DoctorCheck[]): vo
     checks.push({
       section: "Validation",
       status: "error",
-      message: `${errors} spec error(s) across ${parsedSkills.length} skill(s)`,
+      message: `${errors} spec error(s) across ${parsedSkills.length} skill(s): ${preview(failing)}`,
       hint: "Run 'skdd validate' for per-skill details.",
     });
   }
@@ -227,14 +411,26 @@ function checkRegistry(
 
   const formats = [md ? "markdown" : null, json ? "json" : null].filter(Boolean).join(" + ");
   const registryNames = new Set(registry.skills.map((s) => s.name));
-  const diskNames = new Set(
-    parsedSkills
-      .filter((s) => typeof s.frontmatter.name === "string")
-      .map((s) => s.frontmatter.name as string),
+  // A symlinked entry in the canonical dir points at a skill the colony doesn't
+  // own (e.g. a vendor install): it need not be registered, but a row for it is
+  // not stale either — `registry rebuild` keeps such rows.
+  const canonicalPath = join(cwd, canonical);
+  const named = parsedSkills.filter((s) => typeof s.frontmatter.name === "string");
+  const isLinked = (s: ParsedSkill) => {
+    const top = relative(canonicalPath, s.dir).split(/[\\/]/)[0];
+    return Boolean(top) && lstatOrNull(join(canonicalPath, top!))?.isSymbolicLink() === true;
+  };
+  const allNames = new Set(named.map((s) => s.frontmatter.name as string));
+  const ownedNames = new Set(
+    named.filter((s) => !isLinked(s)).map((s) => s.frontmatter.name as string),
   );
 
-  const missingFromRegistry = [...diskNames].filter((n) => !registryNames.has(n)).sort();
-  const missingFromDisk = [...registryNames].filter((n) => !diskNames.has(n)).sort();
+  const missingFromRegistry = [...ownedNames].filter((n) => !registryNames.has(n)).sort();
+  const missingFromDisk = [...registryNames]
+    .filter(
+      (n) => !allNames.has(n) && registry.skills.find((s) => s.name === n)?.source !== "bundled",
+    )
+    .sort();
 
   if (missingFromRegistry.length === 0 && missingFromDisk.length === 0) {
     checks.push({
@@ -249,7 +445,7 @@ function checkRegistry(
       section: "Registry",
       status: "warn",
       message: `${missingFromRegistry.length} skill(s) on disk missing from registry: ${missingFromRegistry.join(", ")}`,
-      hint: "Re-run 'skdd forge' for each, or add them to .skills-registry.md by hand.",
+      hint: "Run 'skdd registry rebuild' (or 'skdd doctor --fix') to regenerate it from disk.",
     });
   }
   if (missingFromDisk.length > 0) {
@@ -257,31 +453,82 @@ function checkRegistry(
       section: "Registry",
       status: "warn",
       message: `${missingFromDisk.length} registry entry/entries with no SKILL.md on disk: ${missingFromDisk.join(", ")}`,
-      hint: "Restore the files or remove the entries from .skills-registry.md.",
+      hint: "Restore the files, or run 'skdd registry rebuild' to drop the stale rows.",
     });
   }
 }
 
 /**
- * Global-mode mirror check: for each harness whose global parent dir exists
- * (e.g. ~/.factory, ~/.claude), verify that the global skills dir is linked
- * to the canonical global skills path per .skdd-sync.json.
+ * Compare the registry with its deterministic regeneration. Conflict markers
+ * are an error (agents can't parse a half-merged table); descriptions that no
+ * longer match their SKILL.md are a warning. Pure ordering differences are not
+ * reported — they only matter to `--fix`, which normalizes them.
  */
-function checkGlobalMirrors(canonicalPath: string, checks: DoctorCheck[]): void {
-  const home = skddHome();
-  const state = loadState(home);
-
-  // Collect harnesses whose global parent dir exists on disk.
-  const existingHarnesses: Harness[] = [];
-  for (const id of Object.keys(HARNESSES) as Harness[]) {
-    const targetDir = globalSkillsDir(id); // e.g. /home/user/.factory/skills
-    const parentDir = dirname(targetDir); // e.g. /home/user/.factory
-    if (existsSync(parentDir)) {
-      existingHarnesses.push(id);
-    }
+function checkRegistryDrift(
+  root: string,
+  checks: DoctorCheck[],
+  global: boolean,
+): RebuildPlan | null {
+  let plan: RebuildPlan;
+  try {
+    plan = planRegistryRebuild(root);
+  } catch (err) {
+    checks.push({
+      section: "Registry",
+      status: "warn",
+      message: `could not plan a registry rebuild: ${(err as Error).message}`,
+    });
+    return null;
   }
+  const md = join(root, ".skills-registry.md");
+  if (existsSync(md) && splitConflict(readFileSync(md, "utf8"))) {
+    checks.push({
+      section: "Registry",
+      status: "error",
+      message: ".skills-registry.md contains git conflict markers",
+      hint: "Run 'skdd registry rebuild' — it merges both sides (max uses, latest date) deterministically.",
+    });
+  } else if (global && plan.updated.length > 0) {
+    checks.push({
+      section: "Registry",
+      status: "warn",
+      message: `${plan.updated.length} registry row(s) out of date with their SKILL.md: ${preview(plan.updated)}`,
+      hint: "Run 'skdd registry rebuild' (or 'skdd doctor --fix').",
+    });
+  }
+  if (plan.duplicates.length > 0) {
+    checks.push({
+      section: "Registry",
+      status: "warn",
+      message: `skill name(s) defined more than once on disk: ${preview(plan.duplicates)}`,
+      hint: "Rename or archive one copy — harnesses load only one skill per name.",
+    });
+  }
+  return plan;
+}
 
-  if (existingHarnesses.length === 0) {
+/** "a, b, c +N more" — keeps check messages one line long on big colonies. */
+function preview(names: string[], max = 5): string {
+  const head = names.slice(0, max).join(", ");
+  return names.length > max ? `${head} +${names.length - max} more` : head;
+}
+
+/**
+ * Global-mode harness check, one line per detected target dir (built-in
+ * harnesses whose parent dir exists + custom targets in .skdd-sync.json):
+ *   - a whole-dir mirror recorded in .skdd-sync.json is verified as before;
+ *   - a whole-dir symlink to the colony (or the colony itself) is OK;
+ *   - a real dir is audited per skill: unlinked colony skills, shadow copies,
+ *     foreign links, and dead symlinks — everything `skdd sync -g` would change.
+ */
+function checkGlobalMirrors(
+  root: string,
+  canonicalPath: string,
+  ctx: SyncContext | null,
+  checks: DoctorCheck[],
+): void {
+  const state = loadState(root);
+  if (!ctx || ctx.plans.length === 0) {
     checks.push({
       section: "Mirrors",
       status: "ok",
@@ -289,46 +536,205 @@ function checkGlobalMirrors(canonicalPath: string, checks: DoctorCheck[]): void 
     });
     return;
   }
+  for (const plan of ctx.plans) {
+    checkTargetPlan(plan, state, canonicalPath, checks);
+  }
+}
 
-  const linkedTargets = new Set(state?.mirrors.map((m) => m.target) ?? []);
-  const unlinked: string[] = [];
+function checkTargetPlan(
+  plan: TargetPlan,
+  state: SyncState | null,
+  canonicalPath: string,
+  checks: DoctorCheck[],
+): void {
+  const who = `${plan.target.ids.join("/")} (${tildify(plan.target.path)})`;
+  const push = (status: CheckStatus, message: string, hint?: string) =>
+    checks.push({ section: "Mirrors", status, message: `${who}: ${message}`, hint });
 
-  for (const id of existingHarnesses) {
-    const targetDir = globalSkillsDir(id);
-    if (!linkedTargets.has(targetDir)) {
-      unlinked.push(id);
-      continue;
-    }
-    // Verify the recorded mirror is still healthy.
-    const mirror = state!.mirrors.find((m) => m.target === targetDir)!;
-    const result = verifyMirror(targetDir, mirror.mode, canonicalPath);
-    if (!result.ok) {
-      checks.push({
-        section: "Mirrors",
-        status: "error",
-        message: `${targetDir}: ${result.reason}`,
-        hint: "Run 'skdd link -g' (or 'skdd link -g --force') to repair.",
-      });
-    }
+  const recorded = state?.mirrors.find((m) => m.target === plan.target.path);
+  if (recorded) {
+    const result = verifyMirror(plan.target.path, recorded.mode, canonicalPath);
+    if (result.ok) push("ok", `${recorded.mode} mirror in sync`);
+    else
+      push(
+        "error",
+        result.reason ?? "mirror drift",
+        "Run 'skdd link -g' (or 'skdd link -g --force') to repair.",
+      );
+    return;
+  }
+  switch (plan.state) {
+    case "mirror":
+      push("ok", "whole-dir symlink to the colony — sees every skill");
+      return;
+    case "colony":
+      push("ok", "is the colony dir itself");
+      return;
+    case "dangling":
+      push(
+        "error",
+        "skills dir is a dead symlink",
+        "Remove or repoint it by hand, then run 'skdd sync -g --apply'.",
+      );
+      return;
+    case "not-dir":
+      push("error", "a regular file sits where the skills dir should be");
+      return;
+    case "absent":
+      push(
+        "warn",
+        `skills dir missing — ${plan.items.length} colony skill(s) not linked`,
+        "Run 'skdd sync -g --apply' (per-skill, additive) — or 'skdd link -g' for a whole-dir symlink.",
+      );
+      return;
   }
 
-  if (unlinked.length > 0) {
+  const c = countActions(plan);
+  const byAction = (a: PlanItem["action"]) => plan.items.filter((i) => i.action === a);
+  const total = c.ok + c.link + c.heal + c.shadow + c.foreign + c.conflict;
+  let clean = true;
+  if (c.link > 0) {
+    clean = false;
+    push(
+      "warn",
+      `${c.link} of ${total} colony skill(s) not linked: ${preview(byAction("link").map((i) => i.skill))}`,
+      "Run 'skdd sync -g --apply' — additive per-skill links; unmanaged skills are never touched.",
+    );
+  }
+  const dead = [
+    ...byAction("heal"),
+    ...byAction("prune").filter((i) => realOrNull(i.path) === null),
+    ...byAction("broken"),
+  ];
+  if (dead.length > 0) {
+    clean = false;
+    push(
+      "warn",
+      `${dead.length} dead symlink(s): ${preview(
+        dead.map((i) => `${i.skill} → ${tildify(i.previousLink ?? "")}`),
+        3,
+      )}`,
+      "Run 'skdd doctor -g --fix' — repoints colony-named links, removes the rest (receipt in .skdd-forks/).",
+    );
+  }
+  const excludedLive = byAction("prune").filter((i) => realOrNull(i.path) !== null);
+  if (excludedLive.length > 0) {
+    clean = false;
+    push(
+      "warn",
+      `${excludedLive.length} link(s) to skills excluded on this machine: ${preview(excludedLive.map((i) => i.skill))}`,
+      "Run 'skdd sync -g --apply' to retract them.",
+    );
+  }
+  const shadows = byAction("shadow");
+  if (shadows.length > 0) {
+    clean = false;
+    const diverged = shadows.filter((i) => !i.diff?.identical);
+    const identical = shadows.length - diverged.length;
+    const parts = [
+      identical ? `${identical} identical (safe to reclaim)` : "",
+      diverged.length
+        ? `${diverged.length} diverged: ${preview(
+            diverged.map((i) => i.skill),
+            4,
+          )}`
+        : "",
+    ].filter(Boolean);
+    push(
+      "warn",
+      `${shadows.length} real-dir shadow cop${shadows.length === 1 ? "y" : "ies"} of colony skills — ${parts.join("; ")}`,
+      "Real-dir copies drift silently. 'skdd sync -g --reclaim-shadows' shows the plan; add --apply to back them up to .skdd-forks/ and link the colony version.",
+    );
+  }
+  const foreign = byAction("foreign");
+  if (foreign.length > 0) {
+    clean = false;
+    push(
+      "warn",
+      `${foreign.length} link(s) resolve to a different copy than the colony: ${preview(foreign.map((i) => i.skill))}`,
+      "Review with 'skdd sync -g'; --reclaim-shadows repoints them.",
+    );
+  }
+  const unloadable = unloadableEntries(plan);
+  if (unloadable.length > 0) {
+    clean = false;
+    push(
+      "warn",
+      `${unloadable.length} entr${unloadable.length === 1 ? "y" : "ies"} the harness can't load (no SKILL.md, or missing name/description): ${preview(unloadable)}`,
+    );
+  }
+  if (clean) {
+    push("ok", `${c.ok}/${total} colony skill(s) linked · ${plan.unmanaged} unmanaged left as-is`);
+  }
+}
+
+/**
+ * Unmanaged entries a harness would silently skip: a directory without a
+ * SKILL.md, or a SKILL.md lacking the spec-required `name`/`description`.
+ */
+function unloadableEntries(plan: TargetPlan): string[] {
+  const colony = new Set(plan.items.map((i) => i.skill));
+  const out: string[] = [];
+  let names: string[];
+  try {
+    names = readdirSync(plan.dir);
+  } catch {
+    return out;
+  }
+  for (const name of names) {
+    if (name.startsWith(".") || colony.has(name)) continue;
+    const p = join(plan.dir, name);
+    // Only directories (or links to them) are skill candidates; stray files and
+    // dead links (reported separately) are not.
+    let isDir = false;
+    try {
+      isDir = statSync(p).isDirectory();
+    } catch {
+      isDir = false;
+    }
+    if (!isDir) continue;
+    const md = join(p, "SKILL.md");
+    if (!existsSync(md)) {
+      // A grouping dir of nested skills (some harnesses scan one level deeper) is fine.
+      let children: string[] = [];
+      try {
+        children = readdirSync(p);
+      } catch {
+        children = [];
+      }
+      const nested = children.some((c) => existsSync(join(p, c, "SKILL.md")));
+      if (!nested) out.push(name);
+      continue;
+    }
+    try {
+      const fm = matter(readFileSync(md, "utf8")).data as Record<string, unknown>;
+      if (!fm.name || !fm.description) out.push(name);
+    } catch {
+      out.push(name);
+    }
+  }
+  return out.sort();
+}
+
+/** Project mode: only dead symlinks inside real harness dirs are new in v2 (mirrors keep v1 checks). */
+function checkProjectDeadLinks(ctx: SyncContext, checks: DoctorCheck[]): void {
+  for (const plan of ctx.plans) {
+    if (plan.state !== "per-skill") continue;
+    const dead = plan.items.filter(
+      (i) =>
+        i.action === "heal" ||
+        i.action === "broken" ||
+        (i.action === "prune" && realOrNull(i.path) === null),
+    );
+    if (dead.length === 0) continue;
     checks.push({
       section: "Mirrors",
       status: "warn",
-      message: `${unlinked.length} global harness dir(s) exist but are not linked to global skills: ${unlinked.join(", ")}`,
-      hint: "Run 'skdd link -g' to mirror the global skills into each harness dir.",
-    });
-    return;
-  }
-
-  const okCount = existingHarnesses.length - unlinked.length;
-  const hasErrors = checks.some((c) => c.section === "Mirrors" && c.status === "error");
-  if (!hasErrors) {
-    checks.push({
-      section: "Mirrors",
-      status: "ok",
-      message: `${okCount} global harness mirror(s) in sync (${existingHarnesses.join(", ")})`,
+      message: `${relative(ctx.root, plan.target.path) || plan.target.path}: ${dead.length} dead symlink(s): ${preview(
+        dead.map((i) => `${i.skill} → ${tildify(i.previousLink ?? "")}`),
+        3,
+      )}`,
+      hint: "Run 'skdd doctor --fix' to repair them (receipt in .skdd-forks/).",
     });
   }
 }
@@ -478,14 +884,59 @@ function checkInstructions(cwd: string, checks: DoctorCheck[]): void {
   }
 }
 
-function emitJson(cwd: string, canonical: string, checks: DoctorCheck[]): void {
+function emitJson(
+  cwd: string,
+  canonical: string,
+  checks: DoctorCheck[],
+  extra: {
+    fixes?: DoctorFix[];
+    applied?: { mutations: Mutation[]; errors: string[]; receipt: string | null };
+  } = {},
+): void {
   const counts = {
     total: checks.length,
     ok: checks.filter((c) => c.status === "ok").length,
     warn: checks.filter((c) => c.status === "warn").length,
     error: checks.filter((c) => c.status === "error").length,
   };
-  console.log(JSON.stringify({ cwd, canonical, counts, checks }, null, 2));
+  console.log(JSON.stringify({ cwd, canonical, counts, checks, ...extra }, null, 2));
+}
+
+function emitFixPlan(fixes: DoctorFix[], global: boolean): void {
+  if (fixes.length === 0) {
+    logger.dim("Fix plan: nothing for --fix to repair.");
+    return;
+  }
+  console.log(pc.bold(`Fix plan (dry run — nothing changed)`));
+  const byKind = new Map<DoctorFix["kind"], DoctorFix[]>();
+  for (const f of fixes) byKind.set(f.kind, [...(byKind.get(f.kind) ?? []), f]);
+  const LABEL: Record<DoctorFix["kind"], string> = {
+    "heal-link": "↻ repoint dead link to colony",
+    "prune-link": "- remove dead link into colony",
+    "remove-dead-link": "- remove dead link",
+    "rebuild-registry": "⟳ regenerate registry",
+  };
+  for (const [kind, list] of byKind) {
+    console.log(`  ${LABEL[kind]} (${list.length})`);
+    for (const f of list.slice(0, 15)) {
+      console.log(`    ${tildify(f.path)} ${pc.dim(f.detail.replaceAll(homedir(), "~"))}`);
+    }
+    if (list.length > 15) console.log(pc.dim(`    … ${list.length - 15} more (use --json)`));
+  }
+  console.log("");
+  logger.info(
+    `Apply with ${pc.cyan(`skdd doctor${global ? " -g" : ""} --fix`)} — only dead symlinks and generated registry files are touched; every removed link is recorded in .skdd-forks/.`,
+  );
+}
+
+function emitApplied(applied: {
+  mutations: Mutation[];
+  errors: string[];
+  receipt: string | null;
+}): void {
+  logger.success(`--fix applied ${applied.mutations.length} repair(s).`);
+  if (applied.receipt) logger.dim(`receipt: ${tildify(applied.receipt)}`);
+  for (const e of applied.errors) logger.error(e);
 }
 
 function emitHuman(cwd: string, canonical: string, checks: DoctorCheck[]): void {

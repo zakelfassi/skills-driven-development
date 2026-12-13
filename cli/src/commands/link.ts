@@ -8,9 +8,10 @@ import {
   resolveLinkMode,
 } from "../lib/fs-link.js";
 import { globalSkillsDir, skddHome } from "../lib/global.js";
-import { detectAllHarnesses, HARNESSES, type Harness } from "../lib/harness.js";
+import { detectAllHarnesses, HARNESSES, type Harness, projectSkillsDir } from "../lib/harness.js";
 import { logger, pc } from "../lib/logger.js";
 import { emptyState, loadState, removeMirror, saveState, upsertMirror } from "../lib/sync-state.js";
+import { runSync } from "./sync.js";
 
 export interface LinkOptions {
   cwd?: string;
@@ -26,9 +27,37 @@ export interface LinkOptions {
    * and non-destructive: non-colony skills in the target are never touched.
    */
   adopt?: boolean;
+  /**
+   * v2: link each canonical skill individually into each harness dir (zero-drift
+   * symlinks, strictly additive). Same engine as `skdd sync`, but applies unless
+   * `dryRun` is set.
+   */
+  perSkill?: boolean;
+  dryRun?: boolean;
+  /** With perSkill: replace shadow copies (backed up to .skdd-forks/ first). */
+  reclaimShadows?: boolean;
 }
 
 export async function runLink(opts: LinkOptions = {}): Promise<number> {
+  // --dry-run / --reclaim-shadows only exist for the per-skill engine; silently
+  // ignoring them on the whole-dir paths would mutate during a "dry run".
+  if (!opts.perSkill && (opts.dryRun || opts.reclaimShadows)) {
+    logger.error(
+      `${opts.dryRun ? "--dry-run" : "--reclaim-shadows"} requires --per-skill (or use 'skdd sync${opts.global ? " -g" : ""}', which is a dry run by default).`,
+    );
+    return 2;
+  }
+  if (opts.perSkill) {
+    return runSync({
+      cwd: opts.cwd,
+      global: opts.global,
+      harnesses: opts.harnesses,
+      apply: !opts.dryRun,
+      reclaimShadows: opts.reclaimShadows,
+      quiet: opts.quiet,
+      commandLabel: `skdd link${opts.global ? " -g" : ""} --per-skill`,
+    });
+  }
   if (opts.adopt) {
     return runAdopt(opts);
   }
@@ -63,6 +92,13 @@ export async function runLink(opts: LinkOptions = {}): Promise<number> {
       harnesses = ["claude"];
     }
   }
+  const globalOnly = harnesses.filter((h) => HARNESSES[h].skillsDir === null);
+  if (globalOnly.length > 0) {
+    logger.error(
+      `${globalOnly.join(", ")} ${globalOnly.length === 1 ? "is" : "are"} global-only (no project skills dir). Use 'skdd link -g'.`,
+    );
+    return 1;
+  }
 
   const state = loadState(cwd) ?? emptyState(canonical);
   state.canonical = canonical;
@@ -70,14 +106,14 @@ export async function runLink(opts: LinkOptions = {}): Promise<number> {
   if (!quiet) {
     logger.heading(`skdd link — ${mode} mode`);
     logger.dim(`canonical: ${canonical}/`);
-    logger.dim(`mirrors:   ${harnesses.map((h) => HARNESSES[h].skillsDir).join(", ")}`);
+    logger.dim(`mirrors:   ${harnesses.map((h) => projectSkillsDir(h)).join(", ")}`);
     console.log("");
   }
 
   let errorCount = 0;
   let blockedCount = 0;
   for (const harness of harnesses) {
-    const profile = HARNESSES[harness];
+    const profile = { ...HARNESSES[harness], skillsDir: projectSkillsDir(harness) };
     const mirrorAbs = resolve(cwd, profile.skillsDir);
     let result: EnsureMirrorResult;
     try {
@@ -235,9 +271,12 @@ async function runLinkGlobal(opts: LinkOptions): Promise<number> {
 
   if (!quiet) console.log("");
   if (errorCount > 0 || blockedCount > 0) {
-    logger.error(
-      `${errorCount + blockedCount} mirror(s) failed. ${blockedCount > 0 ? "Pass --force to override drift blocks." : ""}`.trim(),
-    );
+    logger.error(`${errorCount + blockedCount} mirror(s) failed.`);
+    if (blockedCount > 0) {
+      logger.dim(
+        "Populated harness dirs: use 'skdd link -g --per-skill' (or 'skdd sync -g --apply') — additive per-skill links that never touch unmanaged skills. --force would replace the whole dir.",
+      );
+    }
     return 1;
   }
   if (!quiet) logger.success(`State written to ${pc.bold(join(home, ".skdd-sync.json"))}`);
@@ -293,7 +332,7 @@ async function runAdopt(opts: LinkOptions): Promise<number> {
   }
 
   const targetOf = (h: Harness) =>
-    opts.global ? globalSkillsDir(h) : resolve(opts.cwd ?? process.cwd(), HARNESSES[h].skillsDir);
+    opts.global ? globalSkillsDir(h) : resolve(opts.cwd ?? process.cwd(), projectSkillsDir(h));
 
   if (!quiet) {
     logger.heading(`skdd ${opts.global ? "link -g " : "link "}--adopt`);
@@ -311,7 +350,7 @@ async function runAdopt(opts: LinkOptions): Promise<number> {
   let failed = 0;
   for (const harness of harnesses) {
     const target = targetOf(harness);
-    const label = opts.global ? target : HARNESSES[harness].skillsDir;
+    const label = opts.global ? target : projectSkillsDir(harness);
 
     // A dir that's already a symlink to canonical sees every skill for free.
     let stat: ReturnType<typeof lstatSync> | null = null;
@@ -399,7 +438,7 @@ export async function runUnlink(opts: UnlinkOptions = {}): Promise<number> {
   let removalFailedCount = 0;
 
   for (const harness of harnesses) {
-    const profile = HARNESSES[harness];
+    const profile = { ...HARNESSES[harness], skillsDir: projectSkillsDir(harness) };
     const mirrorAbs = resolve(cwd, profile.skillsDir);
 
     // Guard: only remove symlinks by default. Real directories require explicit force,

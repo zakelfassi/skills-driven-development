@@ -19,13 +19,16 @@ This repo uses pnpm exclusively — do not use npm or yarn.
 ## Usage
 
 ```
-skdd init [--harness=claude|codex|cursor|copilot|gemini|opencode|goose|amp|auto] [--no-canonical] [-g]
+skdd init [--harness=<id>|auto] [--no-canonical] [-g]
 skdd validate [path...] [--strict]
 skdd proof verify <receipt.json> [--skill=<SKILL.md>] [--json]
 skdd forge <name> [--from-description="..."] [--non-interactive] [--no-canonical] [--skip-link] [-g]
 skdd list [--format=table|json] [-g]
-skdd link [--mode=symlink|copy|auto] [--harness=<list>] [--force] [--quiet] [-g]
-skdd doctor [--json] [-g]
+skdd link [--mode=symlink|copy|auto] [--harness=<list>] [--force] [--quiet] [-g] [--per-skill [--dry-run] [--reclaim-shadows]]
+skdd sync [-g] [--harness=<list>] [--apply] [--reclaim-shadows] [--remote] [--verbose] [--json]
+skdd doctor [--json] [-g] [--fix] [--dry-run]
+skdd registry rebuild [-g] [--check] [--dry-run] [--json]
+skdd budget [-g] [--cap=<chars>] [--similarity=<0-1>] [--top=<n>] [--strict] [--json]   # alias: skdd audit
 skdd import [target] [--json] [--apply] [--canonical=<dir>] [--skip-link] [-g]
 skdd add <source> [selector] [--rename=<name>] [--dry-run] [--json] [--non-interactive] [-g]
 skdd push <skill|pack> [--to=<owner/repo>] [--drop=<id>] [--dry-run] [-g]
@@ -88,7 +91,7 @@ Parses `.skills-registry.md` (and `.skills-registry.json` if present) and prints
 
 ### `skdd link`
 
-Idempotently syncs the canonical `skills/` directory into every harness-expected mirror location (`.claude/skills`, `.codex/skills`, `.cursor/skills`, `.github/skills`, `.gemini/skills`, `.opencode/skills`, `.goose/skills`, `.amp/skills`). On Unix the mirror is a symlink → `../skills`; on Windows it's a file copy tracked in `.skdd-sync.json` so re-running detects drift. `--force` repairs a mirror target that has user data.
+Idempotently syncs the canonical `skills/` directory into every harness-expected mirror location (`.claude/skills`, `.codex/skills`, `.cursor/skills`, `.github/skills`, `.gemini/skills`, `.opencode/skills`, `.goose/skills`, `.amp/skills`, `.factory/skills`, `.omp/skills`, `.agent/skills`, `.agents/skills`). On Unix the mirror is a symlink → `../skills`; on Windows it's a file copy tracked in `.skdd-sync.json` so re-running detects drift. `--force` repairs a mirror target that has user data.
 
 ```bash
 skdd link                             # every detected harness
@@ -104,6 +107,57 @@ skdd link -g --adopt                   # push the global colony into every popul
 skdd link -g --adopt --harness=claude  # just Claude Code's global dir
 ```
 
+**`--per-skill`** (v2, preferred over `--adopt`) — links **each** colony skill individually into each harness dir. Same engine as `skdd sync --apply` (below): additive, zero-drift symlinks, never overwrites or deletes unmanaged skills. Add `--dry-run` to print the plan first.
+
+### `skdd sync`
+
+Per-skill, zero-drift distribution of the colony into every harness dir — the safe answer for populated dirs like `~/.claude/skills`, `~/.codex/skills`, `~/.omp/agent/skills`, where a whole-dir symlink would destroy hand-installed skills and `--adopt` copies silently drift. **Prints the plan by default; `--apply` executes it.**
+
+Every (harness dir, skill) pair gets one action:
+
+| | Action | Meaning | Default |
+|---|---|---|---|
+| `+` | link | skill missing → relative symlink to the canonical skill | applied |
+| `=` | ok | already resolves to the canonical skill (any link chain) | — |
+| `↻` | heal | dead symlink with a colony skill's name → repoint | applied |
+| `-` | prune | symlink *into the colony* for a vanished or machine-excluded skill | applied |
+| `~` | shadow | real-dir copy of a colony skill (identical or diverged — diffed) | kept; `--reclaim-shadows` moves it to `.skdd-forks/` first, then links |
+| `⇄` | foreign | link resolving to a different copy | kept; `--reclaim-shadows` repoints |
+| `!` | broken | dead symlink unrelated to the colony | kept; `skdd doctor --fix` removes it |
+| `⊘` | conflict | a regular file squatting on the name | never touched |
+
+Targets (global): every built-in harness whose parent dir exists, plus custom `targets` in `~/.skdd/.skdd-sync.json`. Dirs shared by several harnesses (goose + `.agents`) or aliased by symlink are visited once; a dir that *is* the colony (e.g. `~/.agents/skills → ~/.skdd/skills`) is never linked into itself.
+
+Per-machine config lives in `.skdd-sync.json` (machine-local, keep it out of git):
+
+```json
+{
+  "machine": "mac",
+  "exclude": ["anvil-only-skill"],
+  "targets": [{ "id": "work-claude", "path": "~/work/.claude/skills", "label": "Claude (work profile)" }]
+}
+```
+
+`machines/<machine>.exclude` (one skill per line, `#` comments) is also honored; the machine name comes from `SKDD_MACHINE`, then `machine`, then the hostname. Git-ignored canonical skills (vendor installs) are never linked. Every non-trivial mutation is recorded in `.skdd-forks/<stamp>/sync-receipt.json`.
+
+**`--remote`** first runs `git fetch` + `git rebase --autostash @{u}` in the colony. Conflicts limited to `.skills-registry.md`, `.skills-registry.json`, or `.colony.json` are regenerated deterministically (both sides' usage stats merged) and the rebase continues; any other conflict aborts the rebase, leaving the tree exactly as it was.
+
+```bash
+skdd sync -g                         # plan for every harness dir on this machine
+skdd sync -g --apply                 # link what's missing, heal dead links
+skdd sync -g --reclaim-shadows       # plan: which stale copies would become links
+skdd sync -g --remote --apply        # pull the colony (RasMakina ↔ Anvil), then relink
+skdd sync -g --harness=omp,openclaw  # just these dirs
+```
+
+### `skdd registry rebuild`
+
+Regenerates `.skills-registry.md` from every `SKILL.md`, **sorted by name (code point, locale-independent)** so two machines never produce different bytes. Source / Last Used / Uses are carried over from existing rows; `archive/<skill>/` and `metadata.status: archived` land in `## Archived`, and existing archived rows are kept. A file with git conflict markers is merged (max uses, latest date) rather than picking a side. Refreshes `.skills-registry.json` and `.colony.json` `skills[]` when present. `--check` exits 1 if the file isn't already deterministic (CI / pre-commit).
+
+### `skdd budget` (alias `skdd audit`)
+
+Measures the skill-listing footprint harnesses pay for: name + description characters (≈ tokens at 4 chars/token) for the colony and for **what each harness dir actually loads** (colony + its own skills), against 16K / 32K-char caps (`--cap` to change). Flags the heaviest descriptions, near-duplicate triggers (TF-IDF cosine, `--similarity`), quoted trigger phrases claimed twice, descriptions with no "Use when…" clause, and model-era prose patterns (review with `fable-5-2-prompt-audit`), then prints a shortlist ranked by characters freed. Skills with `disable-model-invocation: true` don't count. `--strict` exits 1 when the colony exceeds the smallest cap.
+
 ### `skdd doctor`
 
 Health check for a SkDD-enabled project. Inspects:
@@ -114,8 +168,12 @@ Health check for a SkDD-enabled project. Inspects:
 - `.skills-registry.md` + `.skills-registry.json` (parses + detects disk ↔ registry drift)
 - `.skdd-sync.json` mirror state (symlink target drift, missing mirrors, mode mismatches)
 - Instruction files (`CLAUDE.md` / `AGENTS.md` / `.cursor/rules/skills.mdc` / `.github/copilot-instructions.md`) — presence of a `## Skills` block
+- Registry drift against `skdd registry rebuild` (conflict markers are an error; stale descriptions a warning)
+- With `-g`, one line per harness dir: unlinked colony skills, dead symlinks, shadow copies (identical vs diverged), foreign links, and entries the harness can't load (no `SKILL.md` / missing name or description)
 
 Exits 0 on a clean bill of health (warnings allowed), 1 on any error. `--json` emits a structured report for CI consumption.
+
+**`--fix`** repairs dead symlinks — repointing those named like a colony skill, removing the rest (old targets recorded in `.skdd-forks/<stamp>/doctor-receipt.json`) — and regenerates the registry. It never touches real files, directories, or live links. **`--dry-run`** prints the fix plan without changing anything.
 
 ```bash
 skdd doctor

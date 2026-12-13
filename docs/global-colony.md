@@ -99,9 +99,9 @@ When `skdd list` is run without `-g`, it shows only the project registry. Add `-
 
 ---
 
-## 9-harness global paths table
+## Global paths table (14 harnesses)
 
-The table below documents the global skills directory for each harness, as verified against June 2026 documentation and the live machine.
+The table below documents the global skills directory for each harness. The first nine were verified against June 2026 documentation; the v2 additions (December 2026) were verified on a live multi-harness machine.
 
 | Harness | Global skills dir | Notes |
 |---------|-------------------|-------|
@@ -113,7 +113,18 @@ The table below documents the global skills directory for each harness, as verif
 | OpenCode | `~/.config/opencode/skills/` | Verified |
 | Goose | `~/.agents/skills/` | Best-effort; Goose's Skills extension is deprecated in v1.25+ in favour of the Summon extension, but the path is retained for compatibility. |
 | Amp | `~/.config/agents/skills/` | Verified; also reads `~/.claude/skills/` for compat |
-| Factory Droid | `~/.factory/skills/` | Verified — personal skills that follow you across projects |
+| Factory Droid | `~/.factory/skills/` | Verified — personal skills that follow you across projects. `--harness factory` is an alias. |
+| Oh My Pi (`omp`) | `~/.omp/agent/skills/` | v2. Project scope: `.omp/skills/`. |
+| Google Antigravity (`antigravity`, alias `agy`) | `~/.gemini/antigravity/skills/` | v2. Workspace scope: `.agent/skills/`. Detected when `~/.gemini/antigravity/` exists. |
+| Shared `.agents` (`agents`) | `~/.agents/skills/` | v2. Same dir as Goose — `skdd sync` visits it once. |
+| OpenClaw (`openclaw`) | `~/.openclaw/skills/` | v2, global-only (no project dir). |
+| Hermes Agent (`hermes`) | `~/.hermes/skills/` | v2, global-only (no project dir). |
+
+Anything else — a second Claude profile, a work-only agent — goes in `~/.skdd/.skdd-sync.json` as a custom target: `"targets": [{ "id": "work-claude", "path": "~/work/.claude/skills" }]`. `skdd sync -g` treats it like a built-in harness.
+
+### Populated harness dirs: per-skill sync (v2)
+
+Most global harness dirs already hold skills that aren't in the colony, so a whole-dir symlink (`skdd link -g`) is refused and `--force` would delete them. `skdd sync -g` links each colony skill individually instead — additive, never overwriting or deleting unmanaged skills, and with zero copy drift because every entry is a symlink back to `~/.skdd/skills/<name>`. It prints the plan by default; `--apply` executes it. Stale real-dir copies ("shadows") are diffed and only replaced on `--reclaim-shadows`, after being moved to `~/.skdd/.skdd-forks/`. `skdd doctor -g` reports the same per-dir picture plus dead symlinks, and `--fix` repairs those.
 
 ### Reading the caveats
 
